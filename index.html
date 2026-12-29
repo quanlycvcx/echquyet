@@ -1,0 +1,765 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ếch Quyết – Du Hành Ngân Hà</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #050714;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      color: #f8fafc;
+      user-select: none;
+    }
+    .game-wrapper {
+      position: relative;
+      border-radius: 18px;
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.8), 0 0 0 4px #312e81;
+    }
+    canvas {
+      display: block;
+      cursor: pointer;
+    }
+    .sound-btn {
+      position: absolute;
+      top: 14px;
+      right: 14px;
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      border: 2px solid rgba(255, 255, 255, 0.45);
+      background: rgba(15, 23, 42, 0.6);
+      color: #fff;
+      font-size: 18px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      backdrop-filter: blur(4px);
+    }
+    .sound-btn:hover { background: rgba(30, 41, 59, 0.85); }
+    .hint {
+      margin-top: 14px;
+      font-size: 14px;
+      color: #a5b4fc;
+    }
+    .hint kbd {
+      background: #1e1b4b;
+      border: 1px solid #4338ca;
+      border-radius: 5px;
+      padding: 2px 7px;
+      font-size: 12px;
+      color: #e0e7ff;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="game-wrapper">
+    <canvas id="game" width="420" height="620"></canvas>
+    <button class="sound-btn" id="soundBtn" title="Bật/Tắt âm thanh">🔊</button>
+  </div>
+  <div class="hint">Nhấn <kbd>Space</kbd> / <kbd>↑</kbd> hoặc <strong>nhấp chuột</strong> để kích hoạt tên lửa vượt ngân hà</div>
+
+  <script>
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const soundBtn = document.getElementById('soundBtn');
+
+    const W = canvas.width;
+    const H = canvas.height;
+    const GROUND_H = 68; // Bề mặt Mặt Trăng
+
+    // --- TẢI ẢNH ẾCH QUYẾT CƯỠI TÊN LỬA ---
+    const heroImg = new Image();
+    let heroImgLoaded = false;
+    heroImg.onload = () => { heroImgLoaded = true; };
+    heroImg.src = 'ech_quyet_spacex.png'; // Đổi tên ảnh đã lưu thành tên này và đặt cùng thư mục
+
+    // --- ÂM THANH (Web Audio API) ---
+    let soundOn = true;
+    let audioCtx = null;
+    function ensureAudio() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    }
+    function playTone(freqStart, freqEnd, duration, type = 'sine', volume = 0.12) {
+      if (!soundOn || !audioCtx) return;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freqStart, audioCtx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd), audioCtx.currentTime + duration);
+      gain.gain.setValueAtTime(volume, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start();
+      osc.stop(audioCtx.currentTime + duration);
+    }
+    const sfx = {
+      boost: () => playTone(160, 420, 0.14, 'sawtooth', 0.06),
+      score: () => {
+        playTone(587, 587, 0.08, 'sine', 0.11);
+        setTimeout(() => playTone(880, 1046, 0.14, 'sine', 0.11), 65);
+      },
+      star: () => {
+        playTone(980, 1320, 0.1, 'triangle', 0.12);
+        setTimeout(() => playTone(1320, 1760, 0.16, 'sine', 0.12), 70);
+      },
+      hit: () => playTone(150, 40, 0.3, 'sawtooth', 0.15)
+    };
+    soundBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      soundOn = !soundOn;
+      soundBtn.textContent = soundOn ? '🔊' : '🔇';
+    });
+
+    // --- TRẠNG THÁI GAME ---
+    let state = 'ready'; // 'ready' | 'playing' | 'gameover'
+    let score = 0;
+    let bestScore = Number(localStorage.getItem('ech_quyet_space_best') || 0);
+    let frame = 0;
+    let shake = 0;
+    let flashAlpha = 0;
+
+    // Vật lý chậm & dễ điều khiển
+    const GRAVITY = 0.24;
+    const JUMP = -5.8;
+    const OBSTACLE_SPEED = 1.75;
+    const OBSTACLE_GAP = 178;
+    const OBSTACLE_WIDTH = 66;
+    const OBSTACLE_INTERVAL = 165;
+
+    const hero = { x: 112, y: H / 2 - 40, vy: 0, radius: 18, angle: 0 };
+
+    let obstacles = [];
+    let energyStars = [];
+    let comets = [];
+    let particles = [];
+    let floatingTexts = [];
+    let moonOffset = 0;
+
+    // Lớp sao nền (nhiều tốc độ tạo chiều sâu)
+    let stars = Array.from({ length: 75 }, () => ({
+      x: Math.random() * W,
+      y: Math.random() * (H - GROUND_H),
+      r: 0.6 + Math.random() * 1.8,
+      v: 0.12 + Math.random() * 0.45,
+      phase: Math.random() * Math.PI * 2
+    }));
+
+    // Các hành tinh trôi chậm trong ngân hà
+    let planets = [
+      { x: 90,  y: 120, r: 34, v: 0.08, type: 'saturn' },
+      { x: 310, y: 210, r: 22, v: 0.12, type: 'mars'   },
+      { x: 210, y: 390, r: 28, v: 0.06, type: 'neptune'}
+    ];
+
+    // --- HÀM HỖ TRỢ ---
+    function spawnParticles(x, y, colors, count, speed = 2.6, driftX = 0) {
+      const list = Array.isArray(colors) ? colors : [colors];
+      for (let i = 0; i < count; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const v = (0.4 + Math.random()) * speed;
+        particles.push({
+          x, y,
+          vx: Math.cos(a) * v + driftX,
+          vy: Math.sin(a) * v,
+          life: 1,
+          r: 2 + Math.random() * 3.5,
+          color: list[Math.floor(Math.random() * list.length)]
+        });
+      }
+    }
+
+    function addFloatingText(x, y, text, color = '#fde047') {
+      floatingTexts.push({ x, y, text, color, life: 1 });
+    }
+
+    function updateBest() {
+      if (score > bestScore) {
+        bestScore = score;
+        localStorage.setItem('ech_quyet_space_best', bestScore);
+      }
+    }
+
+    function resetGame() {
+      hero.y = H / 2 - 40;
+      hero.vy = 0;
+      hero.angle = 0;
+      obstacles = [];
+      energyStars = [];
+      comets = [];
+      particles = [];
+      floatingTexts = [];
+      score = 0;
+      frame = 0;
+      shake = 0;
+      flashAlpha = 0;
+      state = 'ready';
+    }
+
+    function triggerGameOver() {
+      if (state === 'gameover') return;
+      state = 'gameover';
+      shake = 12;
+      flashAlpha = 0.65;
+      sfx.hit();
+      spawnParticles(hero.x, hero.y, ['#f97316', '#fde047', '#cbd5e1'], 22, 4.5);
+    }
+
+    function boost() {
+      ensureAudio();
+      if (state === 'ready') {
+        state = 'playing';
+        hero.vy = JUMP;
+        sfx.boost();
+        spawnParticles(hero.x - 24, hero.y + 12, ['#f97316', '#facc15', '#ffffff'], 10, 2.2, -1.6);
+      } else if (state === 'playing') {
+        hero.vy = JUMP;
+        sfx.boost();
+        spawnParticles(hero.x - 24, hero.y + 12, ['#f97316', '#facc15', '#ffffff'], 10, 2.2, -1.6);
+      } else if (state === 'gameover') {
+        resetGame();
+      }
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space' || e.code === 'ArrowUp') {
+        e.preventDefault();
+        boost();
+      }
+    });
+    canvas.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      boost();
+    });
+
+    function spawnObstacle() {
+      const minTop = 78;
+      const maxTop = H - GROUND_H - OBSTACLE_GAP - 78;
+      const topHeight = minTop + Math.random() * (maxTop - minTop);
+      const x = W + 24;
+      const kindTop = Math.random() < 0.5 ? 'satellite' : 'asteroid';
+      const kindBot = Math.random() < 0.5 ? 'asteroid' : 'satellite';
+      obstacles.push({ x, top: topHeight, passed: false, kindTop, kindBot });
+
+      // 60% cơ hội xuất hiện ngôi sao năng lượng (+2 điểm) giữa khe
+      if (Math.random() < 0.6) {
+        energyStars.push({
+          x: x + OBSTACLE_WIDTH / 2,
+          y: topHeight + OBSTACLE_GAP / 2 + (Math.random() - 0.5) * 28,
+          r: 12,
+          phase: Math.random() * Math.PI * 2,
+          collected: false
+        });
+      }
+    }
+
+    function spawnComet() {
+      comets.push({
+        x: W + 40,
+        y: 50 + Math.random() * (H - GROUND_H - 140),
+        vx: 3.2 + Math.random() * 1.8,
+        vy: 0.4 + Math.random() * 0.6,
+        len: 45 + Math.random() * 35
+      });
+    }
+
+    function update() {
+      frame++;
+      if (shake > 0) shake *= 0.85;
+      if (flashAlpha > 0) flashAlpha = Math.max(0, flashAlpha - 0.04);
+
+      stars.forEach(s => {
+        s.x -= s.v;
+        if (s.x < -5) {
+          s.x = W + 5;
+          s.y = Math.random() * (H - GROUND_H);
+        }
+      });
+
+      planets.forEach(p => {
+        p.x -= p.v;
+        if (p.x < -p.r - 40) {
+          p.x = W + p.r + 40 + Math.random() * 60;
+          p.y = 70 + Math.random() * (H - GROUND_H - 160);
+        }
+      });
+
+      // Thỉnh thoảng có sao chổi bay ngang nền (tạo không khí ngân hà)
+      if (frame % 260 === 120) spawnComet();
+      for (let i = comets.length - 1; i >= 0; i--) {
+        const c = comets[i];
+        c.x -= c.vx;
+        c.y += c.vy;
+        if (c.x < -100 || c.y > H) comets.splice(i, 1);
+      }
+
+      // Hạt lửa & khói tên lửa
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const pt = particles[i];
+        pt.x += pt.vx;
+        pt.y += pt.vy;
+        pt.life -= 0.035;
+        if (pt.life <= 0) particles.splice(i, 1);
+      }
+
+      for (let i = floatingTexts.length - 1; i >= 0; i--) {
+        const ft = floatingTexts[i];
+        ft.y -= 0.9;
+        ft.life -= 0.025;
+        if (ft.life <= 0) floatingTexts.splice(i, 1);
+      }
+
+      if (state === 'ready') {
+        hero.y = H / 2 - 40 + Math.sin(frame * 0.045) * 8;
+        hero.angle = Math.sin(frame * 0.045) * 0.05;
+        moonOffset = (moonOffset + OBSTACLE_SPEED * 0.35) % 140;
+        return;
+      }
+
+      if (state === 'playing') {
+        moonOffset = (moonOffset + OBSTACLE_SPEED) % 140;
+
+        hero.vy += GRAVITY;
+        hero.y += hero.vy;
+        hero.angle = Math.max(-0.32, Math.min(0.55, hero.vy * 0.06));
+
+        // Đuôi lửa nhỏ liên tục khi bay
+        if (frame % 3 === 0) {
+          particles.push({
+            x: hero.x - 24,
+            y: hero.y + 10 + (Math.random() - 0.5) * 4,
+            vx: -1.6 - Math.random(),
+            vy: (Math.random() - 0.5) * 0.6,
+            life: 0.75,
+            r: 2 + Math.random() * 2.5,
+            color: Math.random() < 0.5 ? '#f97316' : '#fde047'
+          });
+        }
+
+        if (frame % OBSTACLE_INTERVAL === 0) spawnObstacle();
+
+        for (let i = obstacles.length - 1; i >= 0; i--) {
+          const o = obstacles[i];
+          o.x -= OBSTACLE_SPEED;
+
+          if (!o.passed && o.x + OBSTACLE_WIDTH < hero.x) {
+            o.passed = true;
+            score++;
+            updateBest();
+            sfx.score();
+            spawnParticles(hero.x, hero.y - 18, ['#fde047', '#38bdf8'], 8, 2.2);
+            addFloatingText(hero.x, hero.y - 28, '+1', '#e0e7ff');
+          }
+
+          const r = hero.radius - 4;
+          const hitX = hero.x + r > o.x && hero.x - r < o.x + OBSTACLE_WIDTH;
+          const hitY = hero.y - r < o.top || hero.y + r > o.top + OBSTACLE_GAP;
+          if (hitX && hitY) triggerGameOver();
+
+          if (o.x + OBSTACLE_WIDTH < -30) obstacles.splice(i, 1);
+        }
+
+        for (let i = energyStars.length - 1; i >= 0; i--) {
+          const s = energyStars[i];
+          s.x -= OBSTACLE_SPEED;
+          s.phase += 0.08;
+          const dist = Math.hypot(hero.x - s.x, hero.y - s.y);
+          if (!s.collected && dist < hero.radius + s.r + 5) {
+            s.collected = true;
+            score += 2;
+            updateBest();
+            sfx.star();
+            spawnParticles(s.x, s.y, ['#fde047', '#38bdf8'], 14, 3);
+            addFloatingText(s.x, s.y - 12, '+2 ★', '#fde047');
+          }
+          if (s.collected || s.x < -30) energyStars.splice(i, 1);
+        }
+
+        if (hero.y + hero.radius >= H - GROUND_H) {
+          hero.y = H - GROUND_H - hero.radius;
+          triggerGameOver();
+        }
+        if (hero.y - hero.radius < 0) {
+          hero.y = hero.radius;
+          hero.vy = 0;
+        }
+      }
+    }
+
+    // --- VẼ BỐI CẢNH NGÂN HÀ ---
+    function drawGalaxyBackground() {
+      const grad = ctx.createLinearGradient(0, 0, 0, H - GROUND_H);
+      grad.addColorStop(0, '#020617');
+      grad.addColorStop(0.5, '#0f172a');
+      grad.addColorStop(1, '#1e1b4b');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, H - GROUND_H);
+
+      // Dải tinh vân mờ
+      const neb1 = ctx.createRadialGradient(110, 180, 10, 110, 180, 170);
+      neb1.addColorStop(0, 'rgba(139, 92, 246, 0.18)');
+      neb1.addColorStop(1, 'rgba(139, 92, 246, 0)');
+      ctx.fillStyle = neb1;
+      ctx.fillRect(0, 0, W, H - GROUND_H);
+
+      const neb2 = ctx.createRadialGradient(320, 380, 10, 320, 380, 180);
+      neb2.addColorStop(0, 'rgba(14, 165, 233, 0.15)');
+      neb2.addColorStop(1, 'rgba(14, 165, 233, 0)');
+      ctx.fillStyle = neb2;
+      ctx.fillRect(0, 0, W, H - GROUND_H);
+
+      // Sao lấp lánh
+      stars.forEach(s => {
+        const a = 0.35 + 0.65 * Math.abs(Math.sin(frame * 0.03 + s.phase));
+        ctx.fillStyle = `rgba(255, 255, 255, ${a})`;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    function drawPlanet(p) {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.globalAlpha = 0.72;
+
+      if (p.type === 'saturn') {
+        const g = ctx.createRadialGradient(-8, -8, 4, 0, 0, p.r);
+        g.addColorStop(0, '#fef08a');
+        g.addColorStop(0.6, '#d97706');
+        g.addColorStop(1, '#78350f');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.r, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Vành đai Sao Thổ
+        ctx.strokeStyle = 'rgba(253, 230, 138, 0.7)';
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.ellipse(0, 2, p.r * 1.65, p.r * 0.38, -0.22, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (p.type === 'mars') {
+        const g = ctx.createRadialGradient(-6, -6, 3, 0, 0, p.r);
+        g.addColorStop(0, '#fca5a5');
+        g.addColorStop(0.6, '#dc2626');
+        g.addColorStop(1, '#7f1d1d');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        const g = ctx.createRadialGradient(-7, -7, 4, 0, 0, p.r);
+        g.addColorStop(0, '#bae6fd');
+        g.addColorStop(0.6, '#0284c7');
+        g.addColorStop(1, '#1e3a8a');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    function drawComets() {
+      comets.forEach(c => {
+        const grad = ctx.createLinearGradient(c.x, c.y, c.x + c.len, c.y - c.len * 0.25);
+        grad.addColorStop(0, 'rgba(224, 242, 254, 0.95)');
+        grad.addColorStop(0.3, 'rgba(56, 189, 248, 0.45)');
+        grad.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.strokeStyle = grad;
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(c.x, c.y);
+        ctx.lineTo(c.x + c.len, c.y - c.len * 0.25);
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(c.x, c.y, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    }
+
+    // Vẽ chướng ngại: mảnh vệ tinh vỡ hoặc trụ thiên thạch
+    function drawSpaceObstacle(x, y, w, h, kind, capAtBottom) {
+      if (h <= 0) return;
+      if (kind === 'satellite') {
+        // Thân vệ tinh kim loại vỡ
+        const grad = ctx.createLinearGradient(x, 0, x + w, 0);
+        grad.addColorStop(0, '#334155');
+        grad.addColorStop(0.3, '#cbd5e1');
+        grad.addColorStop(0.6, '#64748b');
+        grad.addColorStop(1, '#1e293b');
+        ctx.fillStyle = grad;
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x, y, w, h);
+
+        // Lưới pin mặt trời xanh dương
+        ctx.fillStyle = '#1d4ed8';
+        for (let py = y + 14; py < y + h - 32; py += 36) {
+          ctx.fillRect(x + 8, py, w - 16, 22);
+          ctx.strokeStyle = '#60a5fa';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x + 8, py, w - 16, 22);
+        }
+
+        // Đầu vỡ cảnh báo màu cam/đỏ
+        const capH = 22, capX = x - 5, capW = w + 10;
+        const capY = capAtBottom ? y + h - capH : y;
+        ctx.fillStyle = '#475569';
+        ctx.beginPath();
+        ctx.roundRect(capX, capY, capW, capH, 5);
+        ctx.fill();
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      } else {
+        // Trụ đá thiên thạch xám nâu có hố va chạm
+        const grad = ctx.createLinearGradient(x, 0, x + w, 0);
+        grad.addColorStop(0, '#292524');
+        grad.addColorStop(0.35, '#78716c');
+        grad.addColorStop(0.7, '#57534e');
+        grad.addColorStop(1, '#1c1917');
+        ctx.fillStyle = grad;
+        ctx.fillRect(x, y, w, h);
+        ctx.strokeStyle = '#1c1917';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x, y, w, h);
+
+        // Hố va chạm nhỏ
+        ctx.fillStyle = 'rgba(28, 25, 23, 0.45)';
+        for (let cy = y + 26; cy < y + h - 26; cy += 48) {
+          ctx.beginPath();
+          ctx.arc(x + 22, cy, 8, 0, Math.PI * 2);
+          ctx.arc(x + 48, cy + 16, 5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        const capH = 22, capX = x - 6, capW = w + 12;
+        const capY = capAtBottom ? y + h - capH : y;
+        ctx.fillStyle = '#57534e';
+        ctx.beginPath();
+        ctx.roundRect(capX, capY, capW, capH, 10);
+        ctx.fill();
+        ctx.strokeStyle = '#292524';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+    }
+
+    function drawEnergyStars() {
+      energyStars.forEach(s => {
+        const glowR = s.r + 10 + Math.sin(s.phase * 1.5) * 3;
+        const glow = ctx.createRadialGradient(s.x, s.y, 2, s.x, s.y, glowR);
+        glow.addColorStop(0, 'rgba(254, 240, 138, 1)');
+        glow.addColorStop(0.45, 'rgba(56, 189, 248, 0.45)');
+        glow.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, glowR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#fef08a';
+        ctx.beginPath();
+        for (let i = 0; i < 5; i++) {
+          const outerA = (i * 4 * Math.PI) / 5 - Math.PI / 2 + s.phase * 0.25;
+          const x = s.x + Math.cos(outerA) * s.r;
+          const y = s.y + Math.sin(outerA) * s.r;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.fill();
+      });
+    }
+
+    function drawMoonSurface() {
+      const y = H - GROUND_H;
+      const g = ctx.createLinearGradient(0, y, 0, H);
+      g.addColorStop(0, '#94a3b8');
+      g.addColorStop(0.3, '#64748b');
+      g.addColorStop(1, '#334155');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, y, W, GROUND_H);
+
+      // Các hố va chạm (craters) trên Mặt Trăng
+      for (let x = -moonOffset; x < W + 140; x += 140) {
+        ctx.fillStyle = '#475569';
+        ctx.beginPath();
+        ctx.ellipse(x + 36, y + 28, 24, 9, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#334155';
+        ctx.beginPath();
+        ctx.ellipse(x + 38, y + 30, 18, 6, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#475569';
+        ctx.beginPath();
+        ctx.ellipse(x + 102, y + 42, 16, 6, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = 'rgba(226, 232, 240, 0.55)';
+      ctx.fillRect(0, y, W, 3);
+    }
+
+    function drawHero() {
+      ctx.save();
+      ctx.translate(hero.x, hero.y);
+      ctx.rotate(hero.angle);
+
+      if (heroImgLoaded) {
+        const w = 78;
+        const h = 60;
+        ctx.drawImage(heroImg, -w / 2, -h / 2, w, h);
+      } else {
+        // Hình dự phòng nếu chưa đặt ảnh ech_quyet_spacex.png
+        ctx.fillStyle = '#e2e8f0';
+        ctx.beginPath();
+        ctx.ellipse(0, 6, 24, 9, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#22c55e';
+        ctx.beginPath();
+        ctx.arc(0, -8, 14, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.restore();
+    }
+
+    function drawParticlesAndTexts() {
+      particles.forEach(pt => {
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, pt.life);
+        ctx.fillStyle = pt.color;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, pt.r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+
+      floatingTexts.forEach(ft => {
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, ft.life);
+        ctx.font = '800 18px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.9)';
+        ctx.lineWidth = 4;
+        ctx.strokeText(ft.text, ft.x, ft.y);
+        ctx.fillStyle = ft.color;
+        ctx.fillText(ft.text, ft.x, ft.y);
+        ctx.restore();
+      });
+    }
+
+    function getMedal() {
+      if (score >= 30) return { label: '🥇 Vàng', color: '#facc15' };
+      if (score >= 15) return { label: '🥈 Bạc', color: '#cbd5e1' };
+      if (score >= 5)  return { label: '🥉 Đồng', color: '#d97706' };
+      return null;
+    }
+
+    function drawUI() {
+      if (state === 'playing' || state === 'gameover') {
+        ctx.font = '800 44px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.lineWidth = 6;
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+        ctx.strokeText(score, W / 2, 72);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(score, W / 2, 72);
+      }
+
+      if (state === 'ready') {
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';
+        ctx.beginPath();
+        ctx.roundRect(W / 2 - 145, H / 2 + 24, 290, 76, 16);
+        ctx.fill();
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#7dd3fc';
+        ctx.font = '800 22px system-ui, sans-serif';
+        ctx.fillText('ẾCH QUYẾT – DU HÀNH NGÂN HÀ', W / 2, H / 2 + 56);
+        ctx.fillStyle = '#e0e7ff';
+        ctx.font = '500 14px system-ui, sans-serif';
+        ctx.fillText('Nhấn Space hoặc nhấp để phóng tên lửa', W / 2, H / 2 + 82);
+      }
+
+      if (state === 'gameover') {
+        const medal = getMedal();
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.86)';
+        ctx.beginPath();
+        ctx.roundRect(W / 2 - 135, H / 2 - 90, 270, medal ? 190 : 160, 16);
+        ctx.fill();
+
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#fde047';
+        ctx.font = '800 24px system-ui, sans-serif';
+        ctx.fillText('NHIỆM VỤ TẠM DỪNG', W / 2, H / 2 - 50);
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '600 17px system-ui, sans-serif';
+        ctx.fillText(`Điểm: ${score}`, W / 2, H / 2 - 12);
+        ctx.fillText(`Kỷ lục: ${bestScore}`, W / 2, H / 2 + 16);
+
+        if (medal) {
+          ctx.fillStyle = medal.color;
+          ctx.font = '700 17px system-ui, sans-serif';
+          ctx.fillText(`Huy chương: ${medal.label}`, W / 2, H / 2 + 48);
+        }
+
+        ctx.fillStyle = '#7dd3fc';
+        ctx.font = '600 14px system-ui, sans-serif';
+        ctx.fillText('Nhấn Space hoặc nhấp để bay lại', W / 2, medal ? H / 2 + 80 : H / 2 + 52);
+      }
+
+      if (flashAlpha > 0) {
+        ctx.fillStyle = `rgba(255, 255, 255, ${flashAlpha})`;
+        ctx.fillRect(0, 0, W, H);
+      }
+    }
+
+    function loop() {
+      update();
+
+      ctx.save();
+      if (shake > 0.4) {
+        ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+      }
+      drawGalaxyBackground();
+      planets.forEach(drawPlanet);
+      drawComets();
+      obstacles.forEach(o => {
+        drawSpaceObstacle(o.x, 0, OBSTACLE_WIDTH, o.top, o.kindTop, true);
+        const bottomY = o.top + OBSTACLE_GAP;
+        drawSpaceObstacle(o.x, bottomY, OBSTACLE_WIDTH, H - GROUND_H - bottomY, o.kindBot, false);
+      });
+      drawEnergyStars();
+      drawMoonSurface();
+      drawHero();
+      drawParticlesAndTexts();
+      ctx.restore();
+
+      drawUI();
+      requestAnimationFrame(loop);
+    }
+
+    loop();
+  </script>
+</body>
+</html>
